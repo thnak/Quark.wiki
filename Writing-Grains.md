@@ -108,6 +108,51 @@ Use `ICallContext` to obtain your own `GrainId` when constructing a self-referen
 var self = _factory.GetGrain<IMyGrain>(_ctx.GrainId);
 ```
 
+## Multi-tenant scope initialization
+
+`AddGrainScopeInitializer<TInterface, TBehavior>` configures the per-call `IServiceScope` *before*
+the behavior is constructed — the hook for deriving tenant identity from the grain key and
+populating scoped services the behavior depends on.
+
+```csharp
+public sealed class TenantContext
+{
+    public string TenantId { get; set; } = "";
+}
+
+public sealed class OrderBehavior : IGrainBehavior, IOrderGrain
+{
+    private readonly TenantContext _tenant;
+    private readonly IActivationMemory<OrderState> _memory;
+
+    public OrderBehavior(TenantContext tenant, IActivationMemory<OrderState> memory)
+    {
+        _tenant = tenant;
+        _memory = memory;
+    }
+
+    public Task<string> GetTenantAsync() => Task.FromResult(_tenant.TenantId);
+}
+```
+
+```csharp
+// In silo startup:
+silo.Services.AddScoped<TenantContext>();
+silo.Services.AddGrainScopeInitializer<IOrderGrain, OrderBehavior>((ctx, sp, ct) =>
+{
+    // Convention: GrainId key is "{tenantId}/{orderId}"
+    sp.GetRequiredService<TenantContext>().TenantId = ctx.GrainId.Key.Split('/')[0];
+    return ValueTask.CompletedTask;
+});
+```
+
+The initializer runs on **every** scope Quark creates for `IOrderGrain` — at activation and again on
+each subsequent call — so `TenantContext` is always populated before `OrderBehavior` (or anything
+else in that scope) is constructed. Throwing from the initializer faults the activation and prevents
+the behavior from ever being constructed — use it to reject calls for an unknown tenant. See
+[Architecture](Architecture#per-call-scope-initializers-multi-tenant-di-scoping) for the full binder
+pipeline.
+
 ## Lifecycle hooks
 
 Implement `IActivationLifecycle` to run code on activation and deactivation:
