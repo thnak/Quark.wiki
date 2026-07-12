@@ -65,7 +65,7 @@ flowchart LR
 | Durable grain reminders (in-memory + Redis) | ✅ |
 | `[Reentrant]` concurrent dispatch | ✅ |
 | `[PersistentState]` injection | ✅ |
-| Per-call grain scope initializers (`AddGrainScopeInitializer`, multi-tenant DI scoping) | ✅ |
+| Opt-in user-service-provider factory (`IGrainUserServiceProviderFactory`, per-grain-type cached DI) | ✅ |
 | `IPersistentActivationMemory<T>` | ✅ |
 | `JournaledGrain<TState,TEvent>` event sourcing | ✅ |
 | In-memory streams (`IAsyncStream<T>`) | ✅ |
@@ -172,6 +172,7 @@ dotnet publish src/Quark.Runtime/Quark.Runtime.csproj -f net10.0 -c Release -r l
 - [Clustering and Transport](Clustering-and-Transport)
 - [Source Generators](Source-Generators)
 - [Testing](Testing)
+- [Benchmarks](Benchmarks)
 - [AOT and Trim](AOT-and-Trim)
 - [Samples](Samples)
 - [Orleans Migration Guide](Orleans-Migration)

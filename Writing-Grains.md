@@ -82,22 +82,59 @@ A new `PlayerBehavior` instance is created for every method call and disposed wh
 
 This is the habit that changes coming from Orleans (`Grain` subclasses) or Akka.NET (actor classes): **a mutable field on a behavior does not survive to the next call.** The engine rebuilds the behavior from a fresh `IServiceScope` on every invocation, so fields are scratch space for a single call.
 
+Akka.NET's actor-object model — where a user actor instance is long-lived and its fields *are* the
+actor's state — is not wrong; it is a coherent design that Quark deliberately does not follow. In
+Quark the long-lived runtime object is the `GrainActivation` shell, not the behavior object: the
+behavior is execution logic the shell runs per call, and the shell is what owns identity, ordering,
+state lifetime, timers, disposal, and placement. Anything a behavior needs to remember between
+calls has to be handed to the shell through one of the APIs below, because the behavior instance
+itself is discarded the moment the call returns.
+
 ```csharp
 public sealed class WrongCounter : IGrainBehavior, ICounterGrain
 {
     private int _count;                                  // ⚠ QRK0020: reset between calls
+
     public Task IncrementAsync() { _count++; return Task.CompletedTask; }
+    public Task<int> GetAsync() => Task.FromResult(_count); // always racing back to 0/1
+}
+```
+
+`_count` belongs to one `WrongCounter` instance, which lives for exactly one call. The next
+`IncrementAsync` call gets a brand-new instance with `_count` back at zero — the field looks like
+state but isn't. The corrected shape routes the same counter through the shell via
+`IActivationMemory<T>`, so it survives across calls on the activation:
+
+```csharp
+public sealed class RightCounter : IGrainBehavior, ICounterGrain
+{
+    private readonly IActivationMemory<CounterState> _memory;
+    public RightCounter(IActivationMemory<CounterState> memory) => _memory = memory;
+
+    public Task IncrementAsync() { _memory.Value.Count++; return Task.CompletedTask; }
+    public Task<int> GetAsync() => Task.FromResult(_memory.Value.Count); // survives across calls
 }
 ```
 
 You do not have to remember this — the build does:
 
 - `QRK0020` warns on any mutable instance field of a behavior; `QRK0021` on writable auto-properties.
-- `readonly` constructor-injected fields (services, `IActivationMemory<T>` handles, `ICallContext`) are the intended pattern and produce no warning.
+- `readonly` constructor-injected fields (services, `IActivationMemory<T>` handles, `ICallContext`) are the intended pattern and produce no warning. Injected dependencies and temporary per-call helpers are fine as fields precisely because nothing expects them to survive the call — only *state* is the problem.
 - `BehaviorStartupValidator` constructs every registered behavior at silo startup, so a missing DI registration fails at boot rather than on the first live call.
-- Mutable `static` fields are the one escape the analyzers don't flag yet ([#129](https://github.com/thnak/Quark/issues/129)) — never use them for grain state: statics are shared across *all* activations on the silo and invisible to persistence and clustering.
+- `QRK0022` warns on mutable `static` fields/properties on a behavior — including `static readonly` fields of mutable collection types (e.g. `Dictionary<,>`), since readonly-ness of the reference doesn't make the contents immutable.
 
-Where cross-call state actually lives, from cheapest to most durable: `IActivationMemory<T>` (survives calls, lost on deactivation) → `IManagedActivationMemory<T>` (adds async init/cleanup for resources) → `IPersistentActivationMemory<T>` / `[PersistentState]` (durable) → `JournaledGrain` (event-sourced). The full decision table with lifecycle diagrams is in [Persistence](Persistence); the engine's lifetime and failure contract is in [Lifecycle and Failure Semantics](Lifecycle-and-Failure-Semantics).
+Mutable static state is not grain state — it is process-wide state that happens to be reachable
+from a behavior class, and it fails in two distinct ways:
+
+- **Cross-grain leakage within one process.** A silo hosts many activations of the same grain type side by side; a mutable static field is shared by all of them, so one grain's write is visible to every other grain's read. It is also not thread-safe under `[Reentrant]`/`[StatelessWorker]`, where multiple calls can run concurrently against static state with no synchronization.
+- **Inconsistency across silos.** Static state lives in one silo's process memory only. A cluster with more than one silo has one copy per silo, each silo sees a different value, and none of it is visible to placement, persistence, or diagnostics — the engine has no way to migrate, replicate, or even know about it.
+
+`static readonly` **caches or configuration** — a compiled regex, a loaded config object, a lookup
+table built once at startup — are fine as static state precisely because they hold no grain, user,
+or application state; they are the same value on every silo and never mutated after initialization.
+The distinction QRK0022 draws is mutability, not "static" itself.
+
+Where cross-call state actually lives, from cheapest to most durable: `IActivationMemory<T>` (survives calls, lost on deactivation) → `IManagedActivationMemory<T>` (adds async init/cleanup for resources) → `IPersistentActivationMemory<T>` / `[PersistentState]` (durable) → `JournaledGrain` (event-sourced). Background work and any resource a behavior needs (a connection, a buffer, a subscription) must be owned by one of these lifecycle APIs — or by timers/reminders — rather than kept alive by the behavior instance, which has no `Dispose` the engine will call for you. The full decision table with lifecycle diagrams is in [Persistence](Persistence); the engine's lifetime and failure contract is in [Lifecycle and Failure Semantics](Lifecycle-and-Failure-Semantics).
 
 ## Grain state
 
@@ -129,50 +166,58 @@ Use `ICallContext` to obtain your own `GrainId` when constructing a self-referen
 var self = _factory.GetGrain<IMyGrain>(_ctx.GrainId);
 ```
 
-## Multi-tenant scope initialization
+## Opt-in user-service-provider factory
 
-`AddGrainScopeInitializer<TInterface, TBehavior>` configures the per-call `IServiceScope` *before*
-the behavior is constructed — the hook for deriving tenant identity from the grain key and
-populating scoped services the behavior depends on.
+Every service a behavior's constructor asks for is either Quark-owned (`IActivationMemory<T>`,
+`ICallContext`, etc.) or a user service the developer registered themselves — see
+[Architecture § Quark-owned services vs. user services](Architecture#quark-owned-services-vs-user-services)
+for that distinction. By default, both kinds are re-resolved from the same fresh `IServiceScope` on
+**every** grain call. That's the right default, but it's wasteful when a behavior's own (non-Quark)
+dependencies form an expensive graph (a repository backed by a connection pool, a rules engine, ...)
+that's effectively stateless/reusable across calls. Implement `IGrainUserServiceProviderFactory`
+directly on the behavior class to supply a cached `IServiceProvider`, built once per grain **type** at
+silo startup, that the behavior's own constructor parameters are resolved from on every subsequent
+call:
 
 ```csharp
-public sealed class TenantContext
+public sealed class OrderRepository
 {
-    public string TenantId { get; set; } = "";
+    public OrderRepository(/* expensive connection pool, rules engine, etc. */) { }
 }
 
-public sealed class OrderBehavior : IGrainBehavior, IOrderGrain
+public sealed class OrderBehavior : IGrainBehavior, IOrderGrain, IGrainUserServiceProviderFactory
 {
-    private readonly TenantContext _tenant;
+    private readonly OrderRepository _repo;
     private readonly IActivationMemory<OrderState> _memory;
 
-    public OrderBehavior(TenantContext tenant, IActivationMemory<OrderState> memory)
+    public OrderBehavior(OrderRepository repo, IActivationMemory<OrderState> memory)
     {
-        _tenant = tenant;
+        _repo = repo;
         _memory = memory;
     }
 
-    public Task<string> GetTenantAsync() => Task.FromResult(_tenant.TenantId);
+    // Called once per grain type at silo startup; the returned provider is cached and shared by
+    // every activation of IOrderGrain for the process lifetime.
+    public static IServiceProvider CreateUserServiceProvider(IServiceProvider rootServices) => rootServices;
+
+    public Task<string> GetTotalAsync() => Task.FromResult(_repo.GetTotal(_memory.Value));
 }
 ```
 
 ```csharp
 // In silo startup:
-silo.Services.AddScoped<TenantContext>();
-silo.Services.AddGrainScopeInitializer<IOrderGrain, OrderBehavior>((ctx, sp, ct) =>
-{
-    // Convention: GrainId key is "{tenantId}/{orderId}"
-    sp.GetRequiredService<TenantContext>().TenantId = ctx.GrainId.Key.Split('/')[0];
-    return ValueTask.CompletedTask;
-});
+silo.Services.AddSingleton<OrderRepository>();
+silo.Services.AddMyAssemblyBehaviors(); // generator detects the opt-in and wires up the factory
 ```
 
-The initializer runs on **every** scope Quark creates for `IOrderGrain` — at activation and again on
-each subsequent call — so `TenantContext` is always populated before `OrderBehavior` (or anything
-else in that scope) is constructed. Throwing from the initializer faults the activation and prevents
-the behavior from ever being constructed — use it to reject calls for an unknown tenant. See
-[Architecture](Architecture#per-call-scope-initializers-multi-tenant-di-scoping) for the full binder
-pipeline.
+`CreateUserServiceProvider` runs once per grain type — at silo startup, not per activation, not per
+call — and a throwing implementation fails silo startup before any activation is attempted. Quark's own
+per-call services (`ICallContext`, `IActivationMemory<T>`, etc.) are always resolved from Quark's own
+scope, never from the cached user provider, even if the developer's provider happens to also contain a
+registration for one of those types. `IPersistentActivationMemory<T>`/`[PersistentState]` are not yet
+supported on opted-in behaviors (v1 limitation — see [Source Generators](Source-Generators)). See
+[Architecture](Architecture#opt-in-user-service-provider-factory-per-grain-type-cached-di) for the full
+binder pipeline.
 
 ## Data access from behaviors
 
@@ -181,7 +226,7 @@ behavior exactly like in an ASP.NET Core request — fresh per call, disposed wi
 manual scope juggling. Be clear about what that buys and what it doesn't:
 
 **What the per-call scope solves:** lifetime correctness. No stale change trackers, no `DbContext`
-shared across concurrent calls, natural per-tenant wiring via scope initializers.
+shared across concurrent calls, natural per-tenant wiring via a fresh per-call DI scope.
 
 **What it does not solve:** database performance. A scope per call is not a connection per call —
 but it isn't free batching either. The guidance:
@@ -241,6 +286,14 @@ public sealed class CatalogBehavior : IGrainBehavior, ICatalogGrain
     // Multiple calls may be in-flight simultaneously
 }
 ```
+
+A non-reentrant behavior that `await`s a call back into its own grain interface risks a classic
+single-mailbox deadlock: if the call target is this same activation, its mailbox is already
+occupied processing the current call, so the callback can never be scheduled. `QRK0040` flags the
+common inline shape of this (`await _self.MethodAsync()` where the behavior implements the
+interface `_self` is typed as) at compile time — see
+[Lifecycle and Failure Semantics](Lifecycle-and-Failure-Semantics#mailbox-ordering-and-backpressure) for the
+full deadlock-surface writeup and the heuristic's known false-positive/false-negative shape.
 
 ## Accessing other grains
 

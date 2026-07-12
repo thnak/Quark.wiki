@@ -175,9 +175,11 @@ The generator emits a `BehaviorModel` for any class that:
 
 | Code | Meaning |
 |---|---|
-| `QRK0010` | Behavior class does not implement any `IGrain`-derived interface |
-| `QRK0011` | Behavior class implements multiple `IGrain`-derived interfaces — ambiguous; add `[GrainBehavior("typeName")]` |
-| `QRK0023` | Behavior carries `[ImplicitStreamSubscription]` but the assembly does not reference `Quark.Streaming.InMemory` — auto-registration is skipped (warning) |
+| `QRK0050` | Behavior class does not implement any `IGrain`-derived interface |
+| `QRK0051` | Behavior class implements multiple `IGrain`-derived interfaces — ambiguous; add `[GrainBehavior("typeName")]` |
+| `QRK0052` | Two behaviors use `IPersistentState<T>` on the same `T` with conflicting (stateName, providerName) combinations |
+| `QRK0053` | Behavior carries `[ImplicitStreamSubscription]` but the assembly does not reference `Quark.Streaming.InMemory` — auto-registration is skipped (warning) |
+| `QRK0056` | Behavior implements `IGrainUserServiceProviderFactory` and also uses `IPersistentActivationMemory<T>`/`[PersistentState]` — unsupported combination (v1 limitation) |
 
 ### State type detection
 
@@ -214,8 +216,50 @@ services.AddImplicitStreamSubscription("chat", "RoomGrain");
 The grain-type key honors `[GrainBehavior("key")]`; multiple `[ImplicitStreamSubscription]`
 attributes on one behavior each emit a line. Emission is **guarded**: if the assembly does not
 reference `Quark.Streaming.InMemory` (so `AddImplicitStreamSubscription` is unresolvable), the
-generator skips emission and reports **QRK0023** instead of emitting code that would not compile.
+generator skips emission and reports **QRK0053** instead of emitting code that would not compile.
 Add a `Quark.Streaming.InMemory` reference to silence the warning and enable auto-wiring.
+
+### User-service-provider factory registration
+
+When a behavior class implements `IGrainUserServiceProviderFactory`, the generator emits an additional
+registration call into `AddMyAssemblyBehaviors()`:
+
+```csharp
+// behavior: class MyBehavior : IGrainBehavior, IMyGrain, IGrainUserServiceProviderFactory { ... }
+services.AddGrainUserServiceProviderFactory<IMyGrain, MyBehavior>();
+```
+
+This registers a **satellite dependency resolver** per grain **type** (not per-activation, not
+per-call), allowing the behavior to inject a dedicated `IServiceProvider` — built once at silo
+startup and shared by every activation of that grain type — that reuses heavy, stateless user
+services across all calls without re-resolving them. See
+[`docs/superpowers/specs/2026-07-10-grain-user-service-provider-factory-design.md`](../../docs/superpowers/specs/2026-07-10-grain-user-service-provider-factory-design.md)
+for design details.
+
+#### Activation memory accessor registration
+
+Every generated activation-memory accessor (`IActivationMemory<T>`, `IManagedActivationMemory<T>`,
+`IEagerActivationMemory<T>`) is registered via `AddQuarkOwnedScoped<T>()` rather than plain
+`AddScoped<T>()` — **unconditionally, for every behavior in the assembly**, whether or not that specific
+behavior implements `IGrainUserServiceProviderFactory`. This isn't scoped to opted-in behaviors only:
+the "Quark-only" satellite provider is built once and shared process-wide (see
+[Architecture § Quark-owned services vs. user services](Architecture#quark-owned-services-vs-user-services)),
+so every assembly's accessors need to already be replayable onto it the moment *any* behavior in the
+process opts in, not just the ones that do. On the default (non-satellite) resolution path,
+`AddQuarkOwnedScoped<T>()` performs the exact same `services.AddScoped<T>()` registration under the
+hood and additionally captures a replayable marker — so a behavior that never opts in sees no
+behavioral difference from plain `AddScoped<T>()`, it's simply always the mechanism used.
+
+**v1 limitation**: `IPersistentActivationMemory<T>` and `[PersistentState]` are not yet supported on
+behaviors that implement `IGrainUserServiceProviderFactory`; these features will be enabled in a future
+release. The generator reports this combination as a build error (`QRK0056`) rather than letting it fail
+at runtime.
+
+**v1 limitation**: `CompositeServiceProvider` (the fallback provider used for opted-in behaviors) does not
+merge `IEnumerable<T>` registrations across the Quark-only and user-supplied providers — MS.DI always
+returns a non-null collection for `IEnumerable<T>`, so the Quark-only side's (possibly empty) result always
+wins and the user provider's registrations for that type are never consulted. If a behavior needs multiple
+registered implementations of an interface, aggregate them inside `CreateUserServiceProvider` itself.
 
 ## SerializerGenerator
 

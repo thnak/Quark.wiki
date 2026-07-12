@@ -106,6 +106,12 @@ Quark's M2 milestone moved from the Orleans **Framework model** (inheriting `Gra
 
 **Activation memory** — a `StateHolder<TState>` owned by the shell. Survives across calls on the same activation; lost on deactivation. Exposed to the behavior via `IActivationMemory<TState>`.
 
+**The core contract:** behavior code is execution logic; the activation shell owns identity,
+ordering, state lifetime, timers, disposal, and placement. A behavior instance never outlives the
+call that created it, so anything it needs to remember must be handed to the shell — there is no
+"the actor" to keep it in, only "the current call." See [Writing Grains](Writing-Grains#the-one-rule-behavior-fields-are-per-call)
+for what that means in practice and how it contrasts with long-lived actor-object frameworks.
+
 The shell is the only long-lived object; behaviors are transient. One shell can serve many behavior
 instances over its lifetime — one per call:
 
@@ -148,7 +154,7 @@ sequenceDiagram
     Note over Shell: mailbox serialises concurrent calls
     Shell->>Scope: create per-call scope
     Scope->>Binder: BindAndResolveAsync
-    Note over Binder: bind ICallContext, run GrainScopeInitializer (if registered)
+    Note over Binder: bind ICallContext, resolve via composite provider for opted-in IGrainUserServiceProviderFactory grain types
     Binder->>Beh: construct + resolve ctor deps
     Beh->>Beh: run method
     Beh-->>Shell: result
@@ -201,53 +207,81 @@ silo.Services.AddScoped<IActivationMemory<MyState>>(sp =>
 
 The `BehaviorRegistrationGenerator` eliminates this boilerplate — see [Source Generators](Source-Generators).
 
-## Per-call scope initializers (multi-tenant DI scoping)
+## Quark-owned services vs. user services
 
-`GrainScopeInitializer` is a delegate hook that runs inside every freshly-created per-call
-`IServiceScope`, right after the shell accessor and `ICallContext` are bound but **before** the
-behavior instance (and its scoped constructor dependencies) are resolved:
+Every constructor parameter a behavior asks for comes out of a DI container, but it falls into one of
+two categories:
+
+| | Quark-owned services | User services |
+|---|---|---|
+| Registered by | The runtime — `AddManagedActivationMemory<T>`, `AddEagerActivationMemory<T>`, and the `BehaviorRegistrationGenerator`'s per-behavior accessor registrations all funnel through `AddQuarkOwnedScoped<T>` | The developer — ordinary `silo.Services.AddScoped/AddSingleton/AddTransient<T>()` |
+| Examples | `IActivationShellAccessor`, `ICallContext`/`ICallContextSetter`, `IBehaviorResolver`, `IActivationMemory<T>`, `IManagedActivationMemory<T>`, `IEagerActivationMemory<T>`, `IPersistentActivationMemory<T>` | Repositories, HTTP clients, domain/business services — anything a behavior's constructor needs that isn't a Quark abstraction |
+| Lifetime Quark guarantees | Fresh every call (or scoped to the activation, for shell-backed state) | Whatever the developer registered it as |
+
+**By default the two categories are not actually separated at resolution time.** Both are registered on
+the same `silo.Services` `IServiceCollection` and resolved from the same flat `IServiceScope`, created
+fresh for every grain call (see "Local call flow" above). A behavior's constructor has no way to tell
+which category a given parameter belongs to, and doesn't need to — they're just registrations in one
+container. Reusing a single flat per-call scope for both is what keeps every service, Quark's and the
+developer's alike, provably per-call. That's the actual point of the engine model: it's the mechanism
+that rules out the "a grain leaks a scoped `DbContext` across its lifetime" class of bug the Framework
+model was prone to (see the Framework-vs-Engine table above).
+
+The two categories only become **visibly separate** — living in two different containers instead of
+one — when a behavior opts into `IGrainUserServiceProviderFactory` below, trading the "everything
+re-resolved per call" default for a long-lived, per-grain-type-cached provider for its *own* services.
+Making that trade safely, so a cached user registration can never accidentally shadow a Quark-owned
+type, is why that mechanism needs a second "Quark-only" satellite container and a
+`CompositeServiceProvider` to recombine the two — machinery that doesn't exist, and isn't needed, on
+the default path.
+
+## Opt-in user-service-provider factory (per-grain-type cached DI)
+
+`IGrainUserServiceProviderFactory` is an opt-in mechanism, declared directly on the behavior class,
+that lets a developer supply their own long-lived `IServiceProvider` for their *own* services (the
+right-hand column above) — built once per **grain type** at silo startup instead of once per call.
+Reach for it when a behavior's own constructor dependencies form a non-trivial graph (a repository
+backed by a connection pool, a rules engine, anything with real construction cost) that's effectively
+stateless/reusable across calls:
 
 ```csharp
-public delegate ValueTask GrainScopeInitializer(
-    ICallContext ctx,
-    IServiceProvider scopedProvider,
-    CancellationToken cancellationToken);
-```
-
-`GrainScopeBinder.BindAndResolveAsync` looks the initializer up by `GrainType` in
-`IGrainScopeInitializerRegistry` and, if one is registered, awaits it before calling
-`IBehaviorResolver.Resolve`. If nothing is registered for the grain type, the lookup and delegate
-invocation are skipped entirely — the hook is opt-in per grain type, not a global pipeline step.
-
-This is the extension point behind **multi-tenancy**: derive a tenant from `GrainId.Key` and
-populate a scoped tenant-context service that other scoped dependencies (a tenant-scoped
-`DbContext`, connection string, cache namespace, ...) read from during construction. Register one
-per grain type with `AddGrainScopeInitializer<TInterface, TBehavior>`:
-
-```csharp
-silo.Services.AddScoped<TenantContext>();
-silo.Services.AddGrainScopeInitializer<IOrderGrain, OrderBehavior>((ctx, sp, ct) =>
+public interface IGrainUserServiceProviderFactory
 {
-    // GrainId.Key convention: "{tenantId}/{orderId}"
-    sp.GetRequiredService<TenantContext>().TenantId = ctx.GrainId.Key.Split('/')[0];
-    return ValueTask.CompletedTask;
-});
+    static abstract IServiceProvider CreateUserServiceProvider(IServiceProvider rootServices);
+}
 ```
 
-**Where it runs** — once per activation (`GrainActivation.RunActivationAsync`, before
-`OnActivateAsync`) and again on every subsequent call (`LocalGrainCallInvoker`, before the behavior
-is constructed for that call) — because each of those creates its own fresh `IServiceScope` and the
-binder runs on every scope.
+At silo startup, `SiloHostedService` invokes `CreateUserServiceProvider` once for every grain type whose
+behavior opts in and caches the result in `IUserServiceProviderRegistry`. If at least one behavior opted
+in, it also builds a small "Quark-only" satellite `IServiceProvider` (`QuarkOnlyServiceProviderHolder`)
+containing just Quark's own framework registrations (shell accessor, `ICallContext`, `IBehaviorResolver`,
+activation-memory accessors registered via `AddQuarkOwnedScoped<T>`) — never the developer's services.
 
-**Failure semantics** — an initializer that throws propagates to the caller and faults the
-activation; `GrainActivationTable` removes it so the next call attempts a fresh activation rather
-than reusing a partially-initialized one. Use this to reject calls for an unknown or unauthorized
-tenant before any scoped state, or the behavior itself, is constructed.
+Per call, `GrainScopeBinder.CreateCallScope` decides which scope to use:
+- **Not opted in** (the default, unaffected path): create the flat `IServiceScope` from the root provider,
+  exactly as before — same provider used for binding (`ICallContext`, shell accessor) and for constructing
+  the behavior.
+- **Opted in**: create a scope from the small Quark-only satellite root, and construct the behavior through
+  a `CompositeServiceProvider` that tries the Quark-only scope **first**, falling back to the cached user
+  provider only for types Quark itself doesn't register. Quark-first ordering is load-bearing: if the
+  developer's `CreateUserServiceProvider` returns `rootServices` unchanged (a common, valid choice), that
+  root also contains Quark's own type registrations — querying it first would let a stale, cross-call
+  shared instance of `ICallContext` or similar leak in instead of the real per-call one.
 
-Like other `Add*` registrations, this is deferred: `SiloHostedService.StartAsync` applies all
-`AddGrainScopeInitializer` calls into the singleton `IGrainScopeInitializerRegistry` before the silo
-starts serving calls. See [Writing Grains](Writing-Grains#multi-tenant-scope-initialization) for a
-full worked example.
+`GrainScopeBinder.BindAndResolve` still binds the shell accessor and `ICallContext` (always via the
+binding-side provider — Quark's own scope) before resolving the behavior via `IBehaviorResolver.Resolve`,
+which takes the construction provider as an explicit parameter so the composite is used for the behavior's
+constructor dependencies regardless of which provider `IBehaviorResolver` itself was resolved from.
+
+**Failure semantics** — a `CreateUserServiceProvider` that throws fails silo startup, before any activation
+is attempted, not the first grain call. `IPersistentActivationMemory<T>`/`[PersistentState]` are not yet
+supported on opted-in behaviors (v1 limitation, `BehaviorRegistrationGenerator` reports `QRK0056` at
+compile time — see [Source Generators](Source-Generators)).
+
+See [Writing Grains § Opt-in user-service-provider factory](Writing-Grains#opt-in-user-service-provider-factory)
+for a worked example and
+[`docs/superpowers/specs/2026-07-10-grain-user-service-provider-factory-design.md`](../../docs/superpowers/specs/2026-07-10-grain-user-service-provider-factory-design.md)
+for full design details.
 
 ## Layered architecture
 
